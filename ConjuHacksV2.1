@@ -1,0 +1,547 @@
+import random
+import re
+import time
+
+from bs4 import BeautifulSoup
+from selenium import webdriver
+from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import Select, WebDriverWait
+
+
+def select_browser(browser_type):
+    if browser_type == 1:
+        opts = Options()
+        opts.page_load_strategy = "eager"
+        return webdriver.Chrome(options=opts)
+    elif browser_type == 2:
+        return webdriver.Edge()
+    elif browser_type == 3:
+        return webdriver.Firefox()
+    elif browser_type == 4:
+        return webdriver.Ie()
+    elif browser_type == 5:
+        return webdriver.Safari()
+    else:
+        raise ValueError("Invalid browser type. Please enter a number between 1 and 5.")
+
+
+def clean_cell_text(text):
+    text = re.sub(r"^\d+\.\s*", "", text.strip())
+    if "/" in text:
+        text = text.split("/")[0].strip()
+    return text
+
+
+def normalize_key(verb, subject):
+    return f"{verb.strip().lower()} | {subject.strip().lower()}"
+
+
+def map_subject_to_pronoun(subject):
+    """Map Conjuguemos prompt subjects to verb chart pronoun keys."""
+    s = subject.strip().lower()
+    direct_pronouns = {
+        "yo",
+        "tú",
+        "él",
+        "ella",
+        "usted",
+        "nosotros",
+        "nosotras",
+        "vosotros",
+        "vosotras",
+        "ellos",
+        "ellas",
+        "ustedes",
+    }
+    if s == "nosotras":
+        return "nosotros"
+    if s == "vosotras":
+        return "vosotros"
+    if s in direct_pronouns:
+        return s
+
+    if re.search(r"\b(y|e)\b", s):
+        parts = [p.strip() for p in re.split(r"\b(?:y|e)\b", s) if p.strip()]
+        if "yo" in parts:
+            return "nosotros"
+        if "tú" in parts or "vosotros" in parts or "vosotras" in parts:
+            return "vosotros"
+        if "usted" in parts or "ustedes" in parts:
+            return "ustedes"
+        return "ellos"
+
+    if s.startswith(("los ", "las ", "mis ", "tus ", "sus ", "nuestros ", "nuestras ")):
+        return "ellos"
+
+    return "él"
+
+
+def load_vocab_lookup(driver, lesson_id):
+    """Scrape vocabulary chart table into a {prompt: answer} dictionary."""
+    driver.get(f"https://conjuguemos.com/vocabulary/vocab_chart/{lesson_id}")
+    time.sleep(0.5)
+
+    soup = BeautifulSoup(driver.page_source, "html.parser")
+    table = soup.find("table", class_="table table--fat")
+    lookup = {}
+
+    if table:
+        for row in table.find_all("tr")[1:]:
+            columns = row.find_all("td")
+            if len(columns) == 2:
+                prompt = clean_cell_text(columns[0].text)
+                answer = clean_cell_text(columns[1].text)
+                if prompt and answer:
+                    lookup[prompt] = answer
+    return lookup
+
+
+def load_conjugation_lookup(driver, lesson_id):
+    """Scrape Conjuguemos verb chart cards into {'verb | subject': 'conjugation'}."""
+    driver.get(f"https://conjuguemos.com/verb/verb_chart/{lesson_id}")
+    time.sleep(0.5)
+
+    soup = BeautifulSoup(driver.page_source, "html.parser")
+    lookup = {}
+
+    for card in soup.select(".verb-card"):
+        title_el = card.find("h4")
+        table = card.find("table", class_="equal-cols")
+        if not title_el or not table:
+            continue
+
+        verb = title_el.get_text(strip=True).lower()
+        for row in table.find_all("tr"):
+            cells = row.find_all("td")
+            for idx in (0, 2):
+                if idx + 1 >= len(cells):
+                    continue
+                subject = cells[idx].get_text(strip=True).lower()
+                conj_span = cells[idx + 1].find("span", class_="js-conjugation")
+                conj_text = (
+                    conj_span.get_text(strip=True)
+                    if conj_span
+                    else cells[idx + 1].get_text(strip=True)
+                )
+                if verb and subject and conj_text:
+                    lookup[normalize_key(verb, subject)] = conj_text
+
+    return lookup
+
+
+def resolve_conjugation(question_text, conj_lookup):
+    """Resolve prompts formatted as 'subject/infinitive' (e.g. 'yo/ser')."""
+    text = question_text.strip().lower()
+    if "/" not in text:
+        return None
+
+    subject_raw, verb_raw = [part.strip() for part in text.split("/", 1)]
+    pronoun = map_subject_to_pronoun(subject_raw)
+    return conj_lookup.get(normalize_key(verb_raw, pronoun))
+
+
+def click_by_text(driver, terms, exact=False):
+    """Quickly find and click a visible button/link/label matching any text term."""
+    candidates = driver.find_elements(
+        By.CSS_SELECTOR, "button, a, label, [role='button']"
+    )
+    lowered_terms = [t.lower() for t in terms]
+    for el in candidates:
+        try:
+            if not el.is_displayed() or not el.is_enabled():
+                continue
+            txt = " ".join(el.text.strip().lower().split())
+            if not txt:
+                continue
+            matched = (
+                any(txt == term for term in lowered_terms)
+                if exact
+                else any(term in txt for term in lowered_terms)
+            )
+            if matched:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+                el.click()
+                return el.text.strip()
+        except Exception:
+            continue
+    return None
+
+
+def apply_filter_selection(driver, section_label, desired_value):
+    """
+    Select a desired value (e.g. 'estar', 'yo', 'Future') under a filter
+    heading like 'Verbs', 'Pronouns', or 'Tenses' in the setup modal.
+    Supports both native <select> elements and custom clickable dropdowns.
+    """
+    target = desired_value.strip()
+    if not target:
+        return False
+
+    target_lower = target.lower()
+
+    # 1. Check native <select> elements near the section label
+    selects = driver.find_elements(By.TAG_NAME, "select")
+    for sel_el in selects:
+        try:
+            if not sel_el.is_displayed() or not sel_el.is_enabled():
+                continue
+            # Check nearby text or aria/name/id attributes
+            context_txt = driver.execute_script(
+                """
+                const el = arguments[0];
+                const parent = el.closest('div, section, fieldset, form') || el.parentElement;
+                return ((parent ? parent.innerText : '') + ' ' + (el.id || '') + ' ' + (el.name || '')).toLowerCase();
+                """,
+                sel_el,
+            )
+            if section_label.lower() in context_txt or not section_label:
+                sel = Select(sel_el)
+                for opt in sel.options:
+                    opt_txt = opt.text.strip().lower()
+                    if opt_txt == target_lower or target_lower in opt_txt:
+                        sel.select_by_visible_text(opt.text)
+                        return opt.text.strip()
+        except Exception:
+            continue
+
+    # 2. Check custom dropdown triggers / clickable items matching the section
+    applied = driver.execute_script(
+        """
+        const section = arguments[0].toLowerCase();
+        const target = arguments[1].toLowerCase();
+
+        const isVisible = (el) => {
+            if (!el) return false;
+            const s = window.getComputedStyle(el);
+            if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+
+        // Look for an option/item already visible in an open menu
+        const openItems = Array.from(document.querySelectorAll('li, [role="option"], button, a, label, div'));
+        for (const item of openItems) {
+            if (!isVisible(item) || item.children.length > 2) continue;
+            const t = (item.innerText || '').trim().toLowerCase();
+            if (t === target || (target.length >= 2 && t.includes(target))) {
+                const cls = (item.className || '').toString().toLowerCase();
+                if (cls.includes('option') || cls.includes('item') || cls.includes('select') || item.tagName === 'LI' || item.getAttribute('role') === 'option') {
+                    item.scrollIntoView({block: 'center'});
+                    item.click();
+                    return (item.innerText || '').trim();
+                }
+            }
+        }
+
+        // Otherwise find container with section label and click its dropdown trigger
+        const headings = Array.from(document.querySelectorAll('label, h1, h2, h3, h4, h5, h6, span, div, p'));
+        for (const h of headings) {
+            if (!isVisible(h) || h.children.length > 1) continue;
+            const ht = (h.innerText || '').trim().toLowerCase();
+            if (ht === section || ht.startsWith(section)) {
+                const box = h.closest('div, section, fieldset') || h.parentElement;
+                if (!box) continue;
+                const trigger = box.querySelector('button, [role="combobox"], [role="button"], .select, .dropdown, [class*="dropdown"], [class*="select"]') || box;
+                if (isVisible(trigger)) {
+                    trigger.scrollIntoView({block: 'center'});
+                    trigger.click();
+                    return '__OPENED__';
+                }
+            }
+        }
+        return null;
+        """,
+        section_label,
+        target,
+    )
+
+    if applied == "__OPENED__":
+        time.sleep(0.4)
+        clicked_opt = click_by_text(driver, [target], exact=False)
+        return clicked_opt or False
+
+    return applied or False
+
+
+def find_question_and_input(driver, mode):
+    """Locate the conjugation prompt and editable answer control via DOM query."""
+    found = driver.execute_script(
+        """
+        const isVisible = (el) => {
+            if (!el) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+                return false;
+            }
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+        };
+
+        let qEl = null;
+        let qText = '';
+        const all = Array.from(document.querySelectorAll('body *')).reverse();
+        for (const el of all) {
+            if (!isVisible(el)) continue;
+            if (el.children.length > 2) continue;
+            const raw = (el.innerText || el.textContent || '').trim();
+            if (!raw || raw.length > 45 || raw.includes('http')) continue;
+            if (/^\\d+\\s*\\/\\s*\\d+$/.test(raw)) continue;
+            if (/^[\\wáéíóúüñÁÉÍÓÚÜÑ\\s]+\\/[\\wáéíóúüñÁÉÍÓÚÜÑ\\s]+$/.test(raw)) {
+                qEl = el;
+                qText = raw;
+                break;
+            }
+        }
+
+        let aEl = null;
+        const inputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]'));
+        for (const el of inputs) {
+            if (!isVisible(el) || el.disabled || el.readOnly) continue;
+            const type = (el.getAttribute('type') || 'text').toLowerCase();
+            if (['hidden', 'checkbox', 'radio', 'submit', 'button'].includes(type)) continue;
+            aEl = el;
+            break;
+        }
+
+        return {
+            foundPrompt: Boolean(qEl),
+            foundInput: Boolean(aEl),
+            qText,
+            qEl,
+            aEl,
+        };
+        """
+    )
+
+    if not found or not found.get("foundPrompt") or not found.get("foundInput"):
+        raise RuntimeError(
+            f"Waiting for UI -> prompt={found.get('foundPrompt') if found else False}, "
+            f"input={found.get('foundInput') if found else False}"
+        )
+
+    return found["qEl"], found["aEl"], found["qText"]
+
+
+def set_input_and_submit(driver, input_el, text):
+    """Set input or contenteditable value immediately and submit with Enter."""
+    driver.execute_script(
+        """
+        const el = arguments[0];
+        const val = arguments[1];
+        el.focus();
+        if (el.isContentEditable) {
+            el.textContent = val;
+        } else {
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+                || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+            if (setter) {
+                setter.call(el, val);
+            } else {
+                el.value = val;
+            }
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        """,
+        input_el,
+        text,
+    )
+    input_el.send_keys(Keys.RETURN)
+
+
+def configure_and_start_practice(
+    driver,
+    mode,
+    lesson_id,
+    timer_minutes="5",
+    verb_filter="",
+    pronoun_filter="",
+    tense_filter="",
+):
+    """Handle the setup modal ('All Verbs', filters, 'Next', timer selection, and Start)."""
+    if mode == "vocab":
+        url = f"https://conjuguemos.com/vocabulary/homework/{lesson_id}"
+    else:
+        url = f"https://conjuguemos.com/verb/homework/{lesson_id}"
+
+    print(f"Navigating to {url}...")
+    driver.get(url)
+    time.sleep(1.5)
+
+    # If no custom verb filter is requested, click All Verbs
+    if not verb_filter.strip():
+        clicked_all = click_by_text(driver, ["all verbs", "all"], exact=False)
+        if clicked_all:
+            print(f"Clicked '{clicked_all}'.")
+            time.sleep(0.3)
+    else:
+        applied_verb = apply_filter_selection(driver, "Verbs", verb_filter)
+        if applied_verb:
+            print(f"Selected verb filter: '{applied_verb}'.")
+            time.sleep(0.3)
+
+    if pronoun_filter.strip():
+        applied_pronoun = apply_filter_selection(driver, "Pronouns", pronoun_filter)
+        if applied_pronoun:
+            print(f"Selected pronoun filter: '{applied_pronoun}'.")
+            time.sleep(0.3)
+
+    if tense_filter.strip():
+        applied_tense = apply_filter_selection(driver, "Tenses", tense_filter)
+        if applied_tense:
+            print(f"Selected tense filter: '{applied_tense}'.")
+            time.sleep(0.3)
+
+    clicked_next = click_by_text(driver, ["next"], exact=False)
+    if clicked_next:
+        print(f"Clicked '{clicked_next}'.")
+        time.sleep(0.8)
+
+    mins = str(timer_minutes).strip()
+    if mins:
+        time_terms = [f"{mins} min", f"{mins} minutes", mins]
+        clicked_time = click_by_text(driver, time_terms, exact=False)
+        if clicked_time:
+            print(f"Selected time '{clicked_time}'.")
+            time.sleep(0.3)
+
+    clicked_start = click_by_text(driver, ["start"], exact=False)
+    if clicked_start:
+        print(f"Clicked '{clicked_start}'.")
+
+    deadline = time.time() + 25
+    last_err = None
+    while time.time() < deadline:
+        try:
+            _, _, q_text = find_question_and_input(driver, mode)
+            print(f"Practice screen ready! First prompt: {q_text}")
+            return
+        except Exception as e:
+            last_err = e
+            time.sleep(0.5)
+
+    raise TimeoutException(f"Timed out waiting for practice screen ({last_err})")
+
+
+browser_type = int(
+    input(
+        "Please enter an integer 1-5 for which browser you'd like to use\n"
+        "(you need to download the corresponding webdriver):\n"
+        "1: Chrome\n2: Edge\n3: FireFox\n4: Internet Explorer\n5: Safari\n"
+    )
+)
+mode_choice = input("Choose mode ('vocab' or 'conjugation'): ").strip().lower()
+if mode_choice not in {"vocab", "conjugation"}:
+    raise ValueError("Invalid mode. Please enter 'vocab' or 'conjugation'.")
+
+print("Please enter Conjuguemos login")
+username = input("Username: ")
+password = input("Password: ")
+lesson_id = input("What is the ID of the lesson?\n").strip()
+timer_input = input("How many minutes for the practice timer? (default: 5)\n").strip()
+timer_minutes = timer_input if timer_input else "5"
+verb_filter = input("Filter verbs (leave blank for All Verbs): ").strip()
+pronoun_filter = input("Filter pronouns (leave blank for All Pronouns): ").strip()
+tense_filter = input("Filter tenses (leave blank for All Tenses): ").strip()
+wait_time = float(
+    input("How much time do you want the bot to wait in between questions?\n")
+)
+percent_correct = int(input("What percent do you want out of 100?\n"))
+
+driver = None
+try:
+    driver = select_browser(browser_type)
+
+    driver.get("https://conjuguemos.com/auth/login")
+    driver.maximize_window()
+
+    try:
+        cookie_button = WebDriverWait(driver, 5).until(
+            EC.element_to_be_clickable((By.CLASS_NAME, "js-cookie-confirm-close"))
+        )
+        cookie_button.click()
+        print("Found and clicked cookie accept button element")
+    except TimeoutException:
+        print("Cookie banner not shown; continuing.")
+
+    username_field = WebDriverWait(driver, 10).until(
+        EC.presence_of_element_located((By.ID, "identity"))
+    )
+    username_field.click()
+    username_field.send_keys(username)
+    print("Found username field and entered text")
+
+    password_field = WebDriverWait(driver, 10).until(
+        EC.presence_of_element_located((By.ID, "password"))
+    )
+    password_field.click()
+    password_field.send_keys(password)
+    print("Found password field and entered text")
+
+    login_button = WebDriverWait(driver, 10).until(
+        EC.element_to_be_clickable((By.ID, "login_btn"))
+    )
+    login_button.click()
+    print("Clicked login button; waiting for login...")
+
+    WebDriverWait(driver, 10).until(lambda d: "/auth/login" not in d.current_url)
+    print("Login succeeded.")
+
+    if mode_choice == "vocab":
+        lookup_data = load_vocab_lookup(driver, lesson_id)
+        print(f"Loaded {len(lookup_data)} vocabulary entries.")
+    else:
+        lookup_data = load_conjugation_lookup(driver, lesson_id)
+        print(f"Loaded {len(lookup_data)} conjugation entries.")
+
+    configure_and_start_practice(
+        driver,
+        mode_choice,
+        lesson_id,
+        timer_minutes=timer_minutes,
+        verb_filter=verb_filter,
+        pronoun_filter=pronoun_filter,
+        tense_filter=tense_filter,
+    )
+
+    while True:
+        try:
+            question_input, answer_field, question_text = find_question_and_input(
+                driver, mode_choice
+            )
+            print(f"Question: {question_text}")
+
+            if mode_choice == "vocab":
+                answer = lookup_data.get(question_text)
+            else:
+                answer = resolve_conjugation(question_text, lookup_data)
+
+            if not answer:
+                print(f"No answer found for question: {question_text}")
+                break
+
+            print(f"Answer: {answer}")
+
+            if random.randrange(0, 100) > percent_correct:
+                set_input_and_submit(driver, answer_field, "idk")
+                time.sleep(0.2)
+                _, answer_field, _ = find_question_and_input(driver, mode_choice)
+
+            set_input_and_submit(driver, answer_field, answer)
+            time.sleep(wait_time)
+
+        except Exception as e:
+            print(f"Loop error: {e}")
+            break
+
+except Exception as e:
+    print(f"Setup/navigation error: {e}")
+
+finally:
+    if driver is not None:
+        input("Press Enter in the terminal to close the browser and exit...")
+        driver.quit()
