@@ -1,3 +1,5 @@
+![App Screenshot](conjuhacks.png)
+
 Notes:
 1. This is the second working hack for Conjuguemos 3.
 2. Conhacks utilizes Selenium and needs your login info to access Conjuguemos.
