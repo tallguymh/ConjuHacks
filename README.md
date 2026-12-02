@@ -1,4 +1,4 @@
-![App Screenshot](conjuhacks.png)
+![Logo](conjuhacks.png)
 
 Notes:
 1. This is the second working hack for Conjuguemos 3.
